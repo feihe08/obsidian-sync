@@ -1,0 +1,5 @@
+/.cloudflare/
+/.dev.vars
+/.test-vault/
+/dist/
+/node_modules/
