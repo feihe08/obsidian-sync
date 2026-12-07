@@ -1,4 +1,5 @@
 export const MAX_BLOB_BYTES = 64 * 1024 * 1024;
+export const MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
 
 export interface FileEntry {
   path: string;
@@ -23,10 +24,19 @@ export interface PublishManifest {
   files: FileEntry[];
 }
 
+export interface BackupEntry {
+  id: string;
+  date: string;
+  kind: "daily" | "manual";
+  capturedAt: string | null;
+  revision: string | null;
+  fileCount: number | null;
+}
+
 const textEncoder = new TextEncoder();
 const invalidNameCharacters = /[\u0000-\u001F\u007F\\:*?"<>|\uD800-\uDFFF]/u;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
@@ -36,6 +46,35 @@ export function isHash(value: unknown): value is string {
 
 export function isUuid(value: unknown): value is string {
   return typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
+}
+
+export function isStrongEtag(value: unknown): value is string {
+  return typeof value === "string" && /^"[\x21\x23-\x7E\x80-\xFF]*"$/.test(value);
+}
+
+export function isAccessToken(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9._~+/=-]{1,4096}$/.test(value);
+}
+
+export function isValidDate(value: unknown): value is string {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const time = Date.parse(value);
+  return Number.isFinite(time) && new Date(time).toISOString().startsWith(value + "T");
+}
+
+export function isValidBackupId(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const [date, suffix, extra] = value.split("~");
+  return isValidDate(date) && extra === undefined &&
+    (suffix === undefined || suffix === "scheduled" || isUuid(suffix));
+}
+
+export function foldPath(value: string): string {
+  return value.normalize("NFC").toLowerCase().toUpperCase().normalize("NFC");
+}
+
+export function sameContent(left: FileEntry, right: FileEntry): boolean {
+  return left.hash === right.hash && left.size === right.size;
 }
 
 export function isValidPath(path: string): boolean {
@@ -54,26 +93,32 @@ export function isFileEntry(value: unknown): value is FileEntry {
     value.size >= 0 && value.size <= MAX_BLOB_BYTES;
 }
 
-export function hasValidPaths(paths: readonly string[]): boolean {
-  const occupied = new Map<string, { spelling: string; directory: boolean }>();
+export function findPathConflict(paths: readonly string[]): [string, string] | null {
+  const occupied = new Map<string, { spelling: string; directory: boolean; source: string }>();
   for (const path of paths) {
-    if (!isValidPath(path)) return false;
+    if (!isValidPath(path)) return [path, path];
     const parts = path.split("/");
     let spelling = "";
     let key = "";
     for (const [index, part] of parts.entries()) {
       const directory = index < parts.length - 1;
       spelling += `/${part}`;
-      key += `/${part.normalize("NFC").toLowerCase().toUpperCase().normalize("NFC")}`;
+      key += `/${foldPath(part)}`;
       const previous = occupied.get(key);
-      if (previous && !(directory && previous.directory && spelling === previous.spelling)) return false;
-      occupied.set(key, { spelling, directory });
+      if (previous && !(directory && previous.directory && spelling === previous.spelling)) {
+        return [previous.source, path];
+      }
+      occupied.set(key, { spelling, directory, source: path });
     }
   }
-  return true;
+  return null;
 }
 
-function hasValidFiles(value: unknown): value is FileEntry[] {
+export function hasValidPaths(paths: readonly string[]): boolean {
+  return findPathConflict(paths) === null;
+}
+
+export function hasValidFiles(value: unknown): value is FileEntry[] {
   if (!Array.isArray(value) || !value.every(isFileEntry) || !hasValidPaths(value.map((file) => file.path))) {
     return false;
   }

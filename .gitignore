@@ -1,5 +1,6 @@
 /.cloudflare/
 /.dev.vars
 /.test-vault/
+/.test-vault-pull/
 /dist/
 /node_modules/

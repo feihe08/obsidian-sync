@@ -1,18 +1,22 @@
 {
   "name": "personal-sync",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "scripts": {
     "check": "tsc --noEmit && tsc -p worker/tsconfig.json",
-    "build": "npm run check && esbuild plugin/main.ts --bundle --format=cjs --platform=browser --target=es2020 --external:obsidian --outfile=dist/personal-sync/main.js && cp manifest.json dist/personal-sync/manifest.json",
+    "build": "npm run check && esbuild plugin/main.ts --bundle --format=cjs --platform=node --target=es2020 --external:obsidian --outfile=dist/personal-sync/main.js && cp manifest.json styles.css dist/personal-sync/ && node scripts/package-plugin.mjs",
+    "release": "node scripts/release.mjs",
+    "test": "node --test scripts/*.test.cjs scripts/*.test.mjs",
     "smoke:sync": "node scripts/smoke-sync.mjs"
   },
   "devDependencies": {
     "@cloudflare/vite-plugin": "2.0.0-beta.v.17",
     "@cloudflare/workers-types": "5.20261118.1",
+    "@types/node": "22.20.7",
     "esbuild": "0.28.1",
     "obsidian": "1.8.7",
     "typescript": "5.9.3",
+    "undici": "7.30.1",
     "vite": "8.3.8"
   }
 }

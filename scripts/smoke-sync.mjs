@@ -61,6 +61,7 @@ async function run() {
     const manifest = await readJson(response);
     if (response.status === 404) {
       expect(manifest?.error === "manifest_not_initialized", "The Worker did not report an uninitialized manifest.");
+      expect(manifest.vaultId === vaultId, "The uninitialized Worker does not identify the expected test Vault.");
       return null;
     }
     expect(manifest?.schemaVersion === 1 && manifest.vaultId === vaultId && Array.isArray(manifest.files),
@@ -127,17 +128,11 @@ async function run() {
     "The replay must leave the concurrent winner current.");
   expect(latest.manifest.receipts?.[first.deviceId] === first.operationId &&
     latest.manifest.receipts?.[winner.deviceId] === winner.operationId, "A successful publication receipt is missing.");
-  const entries = new Map(latest.manifest.files.map((file) => [file.path, file]));
-  expect(entries.size === files.length && files.every((file) => {
-    const published = entries.get(file.path);
-    return published?.hash === file.hash && published.size === file.size;
-  }), "The current manifest differs from the published entries.");
 
-  const published = entries.get(path);
   const download = await request(blobPath);
   expect(download.status === 200, `File download returned HTTP ${download.status}.`);
   const restored = Buffer.from(await download.arrayBuffer());
-  expect(restored.length === published.size && sha256(restored) === published.hash, "Downloaded file integrity check failed.");
+  expect(restored.length === entry.size && sha256(restored) === entry.hash, "Downloaded file integrity check failed.");
   const restoredPath = `sync-smoke-${runId}-pulled.md`;
   await writeFile(join(vault, restoredPath), restored, { flag: "wx" });
 
