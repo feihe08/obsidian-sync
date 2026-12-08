@@ -62,7 +62,7 @@ export default class PersonalSyncPlugin extends Plugin {
     try {
       this.connection = await this.store.readConnection();
     } catch (error) {
-      new Notice(`Personal Sync：${error instanceof Error ? error.message : "无法读取已保存的连接。"}`);
+      new Notice(`p-sync：${error instanceof Error ? error.message : "无法读取已保存的连接。"}`);
     }
 
     this.addSettingTab(new PersonalSyncSettingTab(this));
@@ -121,12 +121,12 @@ export default class PersonalSyncPlugin extends Plugin {
 
   private async run(mode?: SetupMode): Promise<void> {
     if (this.busy) {
-      new Notice("Personal Sync：正在同步中。");
+      new Notice("p-sync：正在同步中。");
       return;
     }
     const connection = this.connection;
     if (!connection) {
-      new Notice("Personal Sync：请先在插件设置中保存服务器地址和访问令牌。");
+      new Notice("p-sync：请先在插件设置中保存服务器地址和访问令牌。");
       return;
     }
 
@@ -174,13 +174,13 @@ export default class PersonalSyncPlugin extends Plugin {
             vaultId,
           } satisfies DailySuccessRecord);
         }
-        new Notice(`Personal Sync：${outcome.message}`);
+        new Notice(`p-sync：${outcome.message}`);
       }
     } catch (error) {
       if (lock.signal.aborted) {
-        if (!this.unloaded) new Notice("Personal Sync：已取消同步。");
+        if (!this.unloaded) new Notice("p-sync：已取消同步。");
       } else {
-        new Notice(`Personal Sync：${error instanceof Error ? error.message : "同步失败。"}`, 10000);
+        new Notice(`p-sync：${error instanceof Error ? error.message : "同步失败。"}`, 10000);
       }
     } finally {
       this.syncLock = undefined;
@@ -244,7 +244,7 @@ class PersonalSyncSettingTab extends PluginSettingTab {
     const page = this.containerEl.createDiv({ cls: "personal-sync-settings" });
     const nav = page.createDiv({
       cls: "personal-sync-tabs",
-      attr: { role: "tablist", "aria-label": "Personal Sync" },
+      attr: { role: "tablist", "aria-label": "p-sync" },
     });
     const group = "personal-sync-" + crypto.randomUUID();
     const sections = ["connection", "backups"] as const;

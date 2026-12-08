@@ -1,4 +1,4 @@
-# Obsidian Personal Sync
+# p-sync
 
 面向个人的 Obsidian 笔记同步插件（**Obsidian → Cloudflare Worker → 私有 R2**），追求简单、稳定、不丢数据。
 
@@ -19,7 +19,7 @@
 ### 方式一：通过 BRAT 安装并自动更新（推荐）
 
 1. 在 Obsidian **设置 → 第三方插件 → 浏览** 中安装并启用 **BRAT**。
-2. 在 BRAT 中点击 **Add Beta plugin**，填入本仓库地址 `feihe08/obsidian-sync`，安装后启用 **Personal Sync**。后续发布新版本后，BRAT 会自动提示更新。
+2. 在 BRAT 中点击 **Add Beta plugin**，填入本仓库地址 `feihe08/obsidian-sync`，安装后启用 **p-sync**。后续发布新版本后，BRAT 会自动提示更新。
 
 ### 方式二：本地手动安装
 
@@ -28,11 +28,11 @@ npm ci
 npm run build
 ```
 
-将 `dist/personal-sync/` 复制到目标 Vault 的 `.obsidian/plugins/personal-sync/`，重启 Obsidian 并启用 **Personal Sync**。
+将 `dist/personal-sync/` 复制到目标 Vault 的 `.obsidian/plugins/personal-sync/`，重启 Obsidian 并启用 **p-sync**。
 
 ### 首次连接与同步
 
-1. 在 **Personal Sync → 同步** 中填写服务器地址与访问令牌，点击 **保存连接**：
+1. 在 **p-sync → 同步** 中填写服务器地址与访问令牌，点击 **保存连接**：
    - 正式服务：`https://obsidian-sync.figsky.com`（R2 桶 `obsidian-personal-sync`，`VAULT_ID = personal-notes`）
    - 测试服务：`https://obsidian-sync-test.figsky.com`（R2 桶 `obsidian-personal-sync-test`，`VAULT_ID = personal-sync-test`）
    - 访问令牌位于来源 Mac 的 `~/Library/Application Support/Obsidian Personal Sync/worker-secret.json` 中的 `SYNC_TOKEN`。
@@ -42,7 +42,7 @@ npm run build
 
 ## 同步规则
 
-- **触发时机**：每天首次打开或回到 Obsidian 前台时自动同步一次；失败会在下次回到前台时重试。也可随时点击设置页 **立即同步** 或在命令面板执行 **Personal Sync: 立即同步**。同步弹窗提供 **取消同步** 按钮。
+- **触发时机**：每天首次打开或回到 Obsidian 前台时自动同步一次；失败会在下次回到前台时重试。也可随时点击设置页 **立即同步** 或在命令面板执行 **p-sync: 立即同步**。同步弹窗提供 **取消同步** 按钮。
 - **同步范围**：同步普通笔记与附件（单文件上限 64 MiB）；排除 Obsidian 配置目录（`vault.configDir`）、所有 `.` 开头的隐藏文件/目录（如 `.git`、`.trash`、`.DS_Store`）和符号链接。
 - **未保存编辑**：同步开始前自动保存已打开的 Markdown 编辑器缓冲区；更新已打开的笔记时通过 `Vault.process` 原地刷新。
 - **合并与冲突（零死锁）**：
@@ -53,7 +53,7 @@ npm run build
 
 ## 备份与还原
 
-- 在 **设置 → Personal Sync → 备份** 可查看所有按日/手动快照，并点击 **立即备份** 保存当前云端版本。
+- 在 **设置 → p-sync → 备份** 可查看所有按日/手动快照，并点击 **立即备份** 保存当前云端版本。
 - 命令行从快照还原到空目录（自动逐文件校验 SHA-256）：
   ```sh
   node scripts/backup.mjs list "/path/to/connection.json"
