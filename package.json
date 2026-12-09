@@ -1,6 +1,6 @@
 {
   "name": "personal-sync",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "private": true,
   "scripts": {
     "check": "tsc --noEmit && tsc -p worker/tsconfig.json",
