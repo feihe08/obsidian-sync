@@ -1,7 +1,7 @@
 {
   "id": "personal-sync",
   "name": "p-sync",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "minAppVersion": "1.8.10",
   "description": "Personal vault sync through Cloudflare-backed storage.",
   "author": "hefei",
