@@ -42,7 +42,13 @@ const obsidian = {
   TFile,
   MarkdownView,
   Plugin,
-  Modal: class { open() { onNotice("setup modal opened"); } close() {} },
+  Modal: class {
+    constructor(app) { this.app = app; }
+    open() {
+      onNotice(this.constructor?.name === "ConflictResolutionModal" ? "conflict modal opened" : "setup modal opened");
+    }
+    close() {}
+  },
   PluginSettingTab: class {},
   Platform: { isMacOS: true },
   Notice: class { constructor(message) { onNotice(message); } },
@@ -55,6 +61,8 @@ const bundled = buildSync({
       'export { default as PersonalSync } from "./plugin/main";',
       'export { SyncRemote } from "./plugin/remote";',
       'export { StateStore } from "./plugin/state";',
+      'export { buildTextConflictHunks, assembleMergedText } from "./plugin/merge";',
+      'export { VaultFiles } from "./plugin/vault-files";',
     ].join("\n"),
     resolveDir: resolve(__dirname, ".."),
   },
@@ -77,7 +85,7 @@ new Function("module", "exports", "require", bundled)(
     return require(name);
   },
 );
-const { PersonalSync, SyncRemote, StateStore } = moduleOut.exports;
+const { PersonalSync, SyncRemote, StateStore, buildTextConflictHunks, assembleMergedText, VaultFiles } = moduleOut.exports;
 
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const entry = (path, bytes) => ({ path, size: Buffer.byteLength(bytes), hash: hash(bytes) });
@@ -178,11 +186,16 @@ async function createMac(t, { linked = true, server = testServer(), configured =
   const readText = async (rel) => fs.readFile(join(root, rel), "utf8");
 
   let processCalls = 0;
+  const resolvedLinks = {};
+  const renameCalls = [];
   const app = {
     vault: {
       adapter: new FileSystemAdapter(root),
       configDir,
       getFileByPath(path) {
+        return existsSync(join(root, path)) ? new TFile(path) : null;
+      },
+      getAbstractFileByPath(path) {
         return existsSync(join(root, path)) ? new TFile(path) : null;
       },
       async process(file, cb) {
@@ -191,6 +204,23 @@ async function createMac(t, { linked = true, server = testServer(), configured =
         const next = cb(current);
         await fs.writeFile(join(root, file.path), next, "utf8");
         return next;
+      },
+    },
+    metadataCache: { resolvedLinks },
+    fileManager: {
+      async renameFile(file, newPath) {
+        renameCalls.push({ from: file.path, to: newPath });
+        await fs.mkdir(dirname(join(root, newPath)), { recursive: true });
+        await fs.rename(join(root, file.path), join(root, newPath));
+        // Simulate Obsidian updating wikilinks in notes listed in resolvedLinks.
+        for (const [source, targets] of Object.entries(resolvedLinks)) {
+          if (targets[file.path] && existsSync(join(root, source))) {
+            const oldStem = file.path.replace(/\.md$/i, "");
+            const newStem = newPath.replace(/\.md$/i, "");
+            const text = await fs.readFile(join(root, source), "utf8");
+            await fs.writeFile(join(root, source), text.replaceAll(`[[${oldStem}]]`, `[[${newStem}]]`), "utf8");
+          }
+        }
       },
     },
     workspace: {
@@ -243,8 +273,11 @@ async function createMac(t, { linked = true, server = testServer(), configured =
     readDisk,
     readText,
     getProcessCalls: () => processCalls,
+    resolvedLinks,
+    renameCalls,
     async syncNow() { attachServer(); await plugin.syncNow(); },
     async startSetup(mode) { attachServer(); await plugin.startSetup(mode); },
+    async resolveConflicts(map) { attachServer(); return plugin.resolveConflicts(map); },
     async readState() { return JSON.parse(await fs.readFile(join(stateDir, "sync-state.json"), "utf8")); },
   };
 }
@@ -338,11 +371,11 @@ run("non-overlapping Markdown edits auto-merge across concurrent ETag contention
   assert.equal(await macA.readText("doc.md"), expected);
 });
 
-run("overlapping Markdown and binary conflicts create conflict copies without blocking sync or deadlocking", async (t) => {
+run("overlapping Markdown and binary conflicts queue for interactive resolution without mutating disk or blocking safe files", async (t) => {
   const server = testServer(false);
   const macA = await createMac(t, { linked: false, server });
-  await macA.writeDisk("note.md", "hello\n");
-  await macA.writeDisk("img.png", Buffer.from([1, 1, 1]));
+  await macA.writeDisk("note.md", "header\n\nhello\n\nfooter\n");
+  await macA.writeDisk("img.png", Buffer.from([0, 1, 1, 1]));
   await macA.writeDisk("other.md", "unchanged\n");
   await macA.startSetup("upload");
 
@@ -350,59 +383,105 @@ run("overlapping Markdown and binary conflicts create conflict copies without bl
   await macB.startSetup("download");
 
   // Both Macs edit the same line in note.md and both replace img.png; Mac A also edits other.md.
-  await macA.writeDisk("note.md", "from Mac A\n");
-  await macA.writeDisk("img.png", Buffer.from([2, 2, 2]));
+  await macA.writeDisk("note.md", "header\n\nfrom Mac A\n\nfooter\n");
+  await macA.writeDisk("img.png", Buffer.from([0, 2, 2, 2]));
   await macA.writeDisk("other.md", "updated cleanly\n");
   await macA.syncNow();
 
-  await macB.writeDisk("note.md", "from Mac B\n");
-  await macB.writeDisk("img.png", Buffer.from([3, 3, 3]));
+  await macB.writeDisk("note.md", "header\n\nfrom Mac B\n\nfooter\n");
+  await macB.writeDisk("img.png", Buffer.from([0, 3, 3, 3]));
   await macB.syncNow();
 
-  // Unrelated file synced cleanly, remote won at original path, local saved as conflict copy & uploaded.
+  // Unrelated file synced cleanly; conflicted files are untouched on disk and queued in pendingConflicts.
   assert.equal(await macB.readText("other.md"), "updated cleanly\n");
-  assert.equal(await macB.readText("note.md"), "from Mac A\n");
-  assert.deepEqual(await macB.readDisk("img.png"), Buffer.from([2, 2, 2]));
-  const entriesB = await fs.readdir(macB.root);
-  const noteCopy = entriesB.find((name) => name.startsWith("note (conflict ") && name.endsWith(".md"));
-  const imgCopy = entriesB.find((name) => name.startsWith("img (conflict ") && name.endsWith(".png"));
-  assert.ok(noteCopy && imgCopy, "expected conflict copies for both note.md and img.png");
-  assert.equal(await macB.readText(noteCopy), "from Mac B\n");
-  assert.deepEqual(await macB.readDisk(imgCopy), Buffer.from([3, 3, 3]));
+  assert.equal(await macB.readText("note.md"), "header\n\nfrom Mac B\n\nfooter\n");
+  assert.deepEqual(await macB.readDisk("img.png"), Buffer.from([0, 3, 3, 3]));
+  assert.equal(macB.plugin.pendingConflicts.length, 2);
+  assert.equal(macB.notices.at(-1), "conflict modal opened");
 
-  // Mac A pulls both conflict copies cleanly and subsequent sync is a no-op (zero deadlock!).
+  const textItem = macB.plugin.pendingConflicts.find((c) => c.kind === "text");
+  const binItem = macB.plugin.pendingConflicts.find((c) => c.kind === "binary");
+  assert.ok(textItem && binItem, "expected text and binary conflict items");
+  assert.equal(binItem.mediaType, "image");
+
+  // Resolve text conflict via hunk merge (both-local-first) and binary via keep-both.
+  const storeB = new StateStore(macB.app.vault, "personal-sync");
+  const plan = await buildTextConflictHunks(
+    await macB.readDisk("note.md"),
+    await storeB.readConflictBlob(textItem.remoteEntry.hash),
+    await storeB.readConflictBlob(textItem.baseEntry.hash),
+  );
+  assert.equal(plan.conflictCount, 1);
+  const [hunk] = plan.segments.filter((s) => s.kind === "conflict");
+  const mergedBytes = assembleMergedText(plan, new Map([[hunk.id, { mode: "both-local-first" }]]));
+
+  const res = await macB.resolveConflicts(new Map([
+    [textItem.id, { kind: "text", action: "merged", bytes: mergedBytes }],
+    [binItem.id, { kind: "binary", action: "keep-both", copyPath: "img-macB.png" }],
+  ]));
+  assert.equal(res.appliedIds.length, 2);
+  assert.equal(macB.plugin.pendingConflicts.length, 0);
+  assert.equal(await macB.readText("note.md"), "header\n\nfrom Mac B\nfrom Mac A\n\nfooter\n");
+  assert.deepEqual(await macB.readDisk("img.png"), Buffer.from([0, 2, 2, 2]));
+  assert.deepEqual(await macB.readDisk("img-macB.png"), Buffer.from([0, 3, 3, 3]));
+
+  // Mac A pulls both resolved changes cleanly and subsequent sync is a no-op.
   await macA.syncNow();
-  assert.equal(await macA.readText(noteCopy), "from Mac B\n");
-  assert.deepEqual(await macA.readDisk(imgCopy), Buffer.from([3, 3, 3]));
+  assert.equal(await macA.readText("note.md"), "header\n\nfrom Mac B\nfrom Mac A\n\nfooter\n");
+  assert.deepEqual(await macA.readDisk("img-macB.png"), Buffer.from([0, 3, 3, 3]));
   await macB.syncNow();
   assert.match(macB.notices.at(-1), /已是最新/);
 });
 
-run("edit beats deletion in both directions so edits are never lost", async (t) => {
+run("modify vs delete conflicts enter queue in both directions and honor keep-modified or confirm-delete", async (t) => {
   const server = testServer(false);
   const macA = await createMac(t, { linked: false, server });
-  await macA.writeDisk("keep-local.md", "v0\n");
-  await macA.writeDisk("keep-remote.md", "v0\n");
+  await macA.writeDisk("local-ed.md", "v0\n");
+  await macA.writeDisk("remote-ed.md", "v0\n");
+  await macA.writeDisk("confirm-del-local.md", "v0\n");
+  await macA.writeDisk("confirm-del-remote.md", "v0\n");
   await macA.startSetup("upload");
 
   const macB = await createMac(t, { linked: false, server });
   await macB.startSetup("download");
 
-  // Mac A deletes keep-local.md and edits keep-remote.md.
-  await fs.unlink(join(macA.root, "keep-local.md"));
-  await macA.writeDisk("keep-remote.md", "remote edit\n");
+  // Mac A deletes local-ed & confirm-del-local; edits remote-ed & confirm-del-remote.
+  await fs.unlink(join(macA.root, "local-ed.md"));
+  await fs.unlink(join(macA.root, "confirm-del-local.md"));
+  await macA.writeDisk("remote-ed.md", "remote edit\n");
+  await macA.writeDisk("confirm-del-remote.md", "remote edit doomed\n");
   await macA.syncNow();
 
-  // Mac B edits keep-local.md and deletes keep-remote.md.
-  await macB.writeDisk("keep-local.md", "local edit\n");
-  await fs.unlink(join(macB.root, "keep-remote.md"));
+  // Mac B edits local-ed & confirm-del-local; deletes remote-ed & confirm-del-remote.
+  await macB.writeDisk("local-ed.md", "local edit\n");
+  await macB.writeDisk("confirm-del-local.md", "local edit doomed\n");
+  await fs.unlink(join(macB.root, "remote-ed.md"));
+  await fs.unlink(join(macB.root, "confirm-del-remote.md"));
   await macB.syncNow();
 
-  assert.equal(await macB.readText("keep-local.md"), "local edit\n");
-  assert.equal(await macB.readText("keep-remote.md"), "remote edit\n");
+  assert.equal(macB.plugin.pendingConflicts.length, 4);
+  const byPath = new Map(macB.plugin.pendingConflicts.map((c) => [c.path, c]));
+  assert.equal(byPath.get("local-ed.md").direction, "local-edited-remote-deleted");
+  assert.equal(byPath.get("remote-ed.md").direction, "remote-edited-local-deleted");
+
+  await macB.resolveConflicts(new Map([
+    [byPath.get("local-ed.md").id, { kind: "modify-delete", action: "keep-modified" }],
+    [byPath.get("remote-ed.md").id, { kind: "modify-delete", action: "keep-modified" }],
+    [byPath.get("confirm-del-local.md").id, { kind: "modify-delete", action: "confirm-delete" }],
+    [byPath.get("confirm-del-remote.md").id, { kind: "modify-delete", action: "confirm-delete" }],
+  ]));
+  assert.equal(macB.plugin.pendingConflicts.length, 0);
+
+  assert.equal(await macB.readText("local-ed.md"), "local edit\n");
+  assert.equal(await macB.readText("remote-ed.md"), "remote edit\n");
+  assert.equal(existsSync(join(macB.root, "confirm-del-local.md")), false);
+  assert.equal(existsSync(join(macB.root, "confirm-del-remote.md")), false);
+
   await macA.syncNow();
-  assert.equal(await macA.readText("keep-local.md"), "local edit\n");
-  assert.equal(await macA.readText("keep-remote.md"), "remote edit\n");
+  assert.equal(await macA.readText("local-ed.md"), "local edit\n");
+  assert.equal(await macA.readText("remote-ed.md"), "remote edit\n");
+  assert.equal(existsSync(join(macA.root, "confirm-del-local.md")), false);
+  assert.equal(existsSync(join(macA.root, "confirm-del-remote.md")), false);
 });
 
 run("case-only rename, folder case rename (with .DS_Store), and file<->folder swap sync cleanly on macOS APFS", async (t) => {
@@ -565,4 +644,153 @@ run(".obsidian config syncs plugins/settings while excluding workspace files, ne
   await macB.syncNow();
   assert.equal(existsSync(join(macB.root, ".obsidian/plugins/calendar")), false);
   assert.equal(existsSync(join(macB.root, ".obsidian/app.json")), true);
+  assert.equal(macB.plugin.pendingConflicts.length, 0);
+});
+
+run("path-case conflicts isolate cleanly while unrelated files sync, and resolve with backlink updates", async (t) => {
+  const server = testServer(false);
+  const macA = await createMac(t, { linked: false, server });
+  await macA.writeDisk("safe.md", "v1\n");
+  await macA.writeDisk("Index.md", "See [[todo]]\n");
+  await macA.startSetup("upload");
+
+  const macB = await createMac(t, { linked: false, server });
+  await macB.startSetup("download");
+
+  // Mac A creates Todo.md & Docs/a.md and edits safe.md; Mac B creates todo.md & docs/b.md.
+  await macA.writeDisk("Todo.md", "remote todo\n");
+  await macA.writeDisk("Docs/a.md", "remote doc a\n");
+  await macA.writeDisk("safe.md", "v2\n");
+  await macA.syncNow();
+
+  await macB.writeDisk("todo.md", "local todo\n");
+  await macB.writeDisk("docs/b.md", "local doc b\n");
+  macB.resolvedLinks["Index.md"] = { "todo.md": 1 };
+  await macB.syncNow();
+
+  // Safe file synced cleanly despite path-case conflicts!
+  assert.equal(await macB.readText("safe.md"), "v2\n");
+  assert.equal(macB.plugin.pendingConflicts.length, 2);
+  const fileCase = macB.plugin.pendingConflicts.find((c) => c.kind === "path-case" && !c.isFolder);
+  const dirCase = macB.plugin.pendingConflicts.find((c) => c.kind === "path-case" && c.isFolder);
+  assert.ok(fileCase && dirCase, "expected both single-file and folder path-case conflicts");
+  assert.deepEqual(new VaultFiles(macB.app).getBacklinks(["todo.md"]), ["Index.md"]);
+
+  // Rename local todo.md -> todo-local.md (with backlinks updated!), merge docs/ -> Docs/.
+  await macB.resolveConflicts(new Map([
+    [fileCase.id, { kind: "path-case", action: "rename-local", newLocalPrefix: "todo-local.md", updateLinks: true }],
+    [dirCase.id, { kind: "path-case", action: "use-remote", updateLinks: true }],
+  ]));
+
+  assert.equal(macB.plugin.pendingConflicts.length, 0);
+  assert.equal(await macB.readText("Index.md"), "See [[todo-local]]\n");
+  assert.equal(await macB.readText("todo-local.md"), "local todo\n");
+  assert.equal(await macB.readText("Todo.md"), "remote todo\n");
+  assert.equal(await macB.readText("Docs/a.md"), "remote doc a\n");
+  assert.equal(await macB.readText("Docs/b.md"), "local doc b\n");
+
+  await macA.syncNow();
+  assert.equal(await macA.readText("Index.md"), "See [[todo-local]]\n");
+  assert.equal(await macA.readText("todo-local.md"), "local todo\n");
+  assert.equal(await macA.readText("Docs/b.md"), "local doc b\n");
+});
+
+run("file vs directory conflicts isolate cleanly and support rename-local with backlinks, keep-remote, and keep-local", async (t) => {
+  const server = testServer(false);
+  const macA = await createMac(t, { linked: false, server });
+  await macA.writeDisk("hub.md", "Link [[Alpha]]\n");
+  await macA.startSetup("upload");
+
+  const macB = await createMac(t, { linked: false, server });
+  await macB.startSetup("download");
+
+  // Mac A creates directory Alpha/sub.md and file Beta; Mac B creates file Alpha and directory Beta/child.md.
+  await macA.writeDisk("Alpha/sub.md", "remote inside Alpha dir\n");
+  await macA.writeDisk("Beta", "remote Beta file\n");
+  await macA.syncNow();
+
+  await macB.writeDisk("Alpha", "local Alpha file\n");
+  await macB.writeDisk("Beta/child.md", "local Beta dir\n");
+  macB.resolvedLinks["hub.md"] = { Alpha: 1 };
+  await macB.syncNow();
+
+  assert.equal(macB.plugin.pendingConflicts.length, 2);
+  const alphaConflict = macB.plugin.pendingConflicts.find((c) => c.kind === "file-dir" && c.conflictRootLocal === "Alpha");
+  const betaConflict = macB.plugin.pendingConflicts.find((c) => c.kind === "file-dir" && c.conflictRootLocal === "Beta");
+  assert.ok(alphaConflict && betaConflict);
+
+  // Rename local Alpha file -> Alpha-note.md (updating link in hub.md), keep local Beta dir (removing remote Beta file).
+  await macB.resolveConflicts(new Map([
+    [alphaConflict.id, { kind: "file-dir", action: "rename-local", newLocalPath: "Alpha-note.md", updateLinks: true }],
+    [betaConflict.id, { kind: "file-dir", action: "keep-local" }],
+  ]));
+
+  assert.equal(macB.plugin.pendingConflicts.length, 0);
+  assert.equal(await macB.readText("hub.md"), "Link [[Alpha-note]]\n");
+  assert.equal(await macB.readText("Alpha-note.md"), "local Alpha file\n");
+  assert.equal(await macB.readText("Alpha/sub.md"), "remote inside Alpha dir\n");
+  assert.equal(await macB.readText("Beta/child.md"), "local Beta dir\n");
+
+  await macA.syncNow();
+  assert.equal(await macA.readText("hub.md"), "Link [[Alpha-note]]\n");
+  assert.equal(await macA.readText("Alpha-note.md"), "local Alpha file\n");
+  assert.equal(await macA.readText("Beta/child.md"), "local Beta dir\n");
+});
+
+run("staleness protection refuses blind overwrite when a conflicted file changes before applying", async (t) => {
+  const server = testServer(false);
+  const macA = await createMac(t, { linked: false, server });
+  await macA.writeDisk("doc.md", "v0\n");
+  await macA.startSetup("upload");
+
+  const macB = await createMac(t, { linked: false, server });
+  await macB.startSetup("download");
+
+  await macA.writeDisk("doc.md", "remote v1\n");
+  await macA.syncNow();
+  await macB.writeDisk("doc.md", "local v1\n");
+  await macB.syncNow();
+
+  assert.equal(macB.plugin.pendingConflicts.length, 1);
+  const item = macB.plugin.pendingConflicts[0];
+
+  // User edits doc.md outside the modal before clicking Apply.
+  await macB.writeDisk("doc.md", "local v2 edited later\n");
+  const result = await macB.resolveConflicts(new Map([
+    [item.id, { kind: "text", action: "keep-remote" }],
+  ]));
+
+  // Must refuse stale overwrite and refresh the conflict with the new local content intact!
+  assert.deepEqual(result.staleIds, [item.id]);
+  assert.equal(result.appliedIds.length, 0);
+  assert.equal(await macB.readText("doc.md"), "local v2 edited later\n");
+  assert.equal(macB.plugin.pendingConflicts.length, 1);
+  assert.equal(macB.plugin.pendingConflicts[0].localEntry.hash, hash(Buffer.from("local v2 edited later\n")));
+});
+
+run("pending conflicts persist across plugin reload and suppress automatic foreground sync", async (t) => {
+  const server = testServer(false);
+  const macA = await createMac(t, { linked: false, server });
+  await macA.writeDisk("x.md", "v0\n");
+  await macA.startSetup("upload");
+
+  const macB = await createMac(t, { linked: false, server });
+  await macB.startSetup("download");
+  await macA.writeDisk("x.md", "A\n");
+  await macA.syncNow();
+  await macB.writeDisk("x.md", "B\n");
+  await macB.syncNow();
+  assert.equal(macB.plugin.pendingConflicts.length, 1);
+
+  // Reload a fresh PersonalSync instance on the same vault: conflicts must reload and block auto-sync.
+  const reloaded = new PersonalSync(macB.app);
+  await reloaded.onload();
+  assert.equal(reloaded.pendingConflicts.length, 1);
+
+  let reads = 0;
+  const origRead = server.remote.readManifest;
+  server.remote.readManifest = async () => { reads++; return origRead(); };
+  macB.fg.openLayout();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(reads, 0, "expected foreground auto-sync to stay quiet while conflicts are pending");
 });

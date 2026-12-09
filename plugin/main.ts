@@ -1,6 +1,14 @@
 import { Modal, Notice, Platform, Plugin, PluginSettingTab, Setting, type App, type ButtonComponent, type TextComponent } from "obsidian";
 import { isAccessToken } from "../shared/protocol";
 import { renderBackupSettings } from "./backup-settings";
+import { ConflictResolutionModal } from "./conflict-modal";
+import {
+  type ApplyResult,
+  type ConflictItem,
+  type ConflictResolution,
+  applyConflictResolutions,
+  readPendingConflicts,
+} from "./conflicts";
 import { normalizeServiceUrl, SyncRemote } from "./remote";
 import { StateStore, type Connection } from "./state";
 import { setupDownload, setupUpload, syncVault } from "./sync";
@@ -36,10 +44,13 @@ function formatSyncTime(record: DailySuccessRecord | null): string {
 
 export default class PersonalSyncPlugin extends Plugin {
   connection: Connection | null = null;
+  pendingConflicts: ConflictItem[] = [];
   private store!: StateStore;
   private busy = false;
   private syncLock?: SyncLock;
   private choice?: FirstSyncModal;
+  private conflictModal?: ConflictResolutionModal;
+  private statusBarEl?: HTMLElement;
   private unloaded = false;
 
   private dailySuccessKey(): string {
@@ -55,24 +66,56 @@ export default class PersonalSyncPlugin extends Plugin {
     return null;
   }
 
+  private updateStatusBar(): void {
+    if (!this.statusBarEl) return;
+    const count = this.pendingConflicts.length;
+    if (count === 0) {
+      this.statusBarEl.hidden = true;
+      this.statusBarEl.setText("");
+      return;
+    }
+    this.statusBarEl.hidden = false;
+    this.statusBarEl.setText(`p-sync：${count} 个冲突待解决`);
+  }
+
   async onload(): Promise<void> {
     if (!Platform.isMacOS) return;
     this.store = new StateStore(this.app.vault, this.manifest.id);
 
     try {
       this.connection = await this.store.readConnection();
+      if (this.connection) {
+        this.pendingConflicts = await readPendingConflicts(this.store, this.connection);
+      }
     } catch (error) {
       new Notice(`p-sync：${error instanceof Error ? error.message : "无法读取已保存的连接。"}`);
     }
 
+    if (typeof this.addStatusBarItem === "function") {
+      this.statusBarEl = this.addStatusBarItem();
+      this.statusBarEl.addClass("personal-sync-status-conflicts");
+      this.statusBarEl.setAttribute("role", "button");
+      this.statusBarEl.setAttribute("tabindex", "0");
+      this.statusBarEl.onclick = () => this.openConflictModal();
+      this.statusBarEl.onkeydown = (event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          this.openConflictModal();
+        }
+      };
+      this.updateStatusBar();
+    }
+
     this.addSettingTab(new PersonalSyncSettingTab(this));
     this.addCommand({ id: "sync-now", name: "立即同步", callback: () => { void this.syncNow(); } });
+    this.addCommand({ id: "resolve-conflicts", name: "解决同步冲突", callback: () => { this.openConflictModal(); } });
 
     this.app.workspace.onLayoutReady(() => {
       if (this.unloaded) return;
       const doc = this.app.workspace.rootSplit.doc;
       const foreground = () => {
         if (doc.visibilityState === "visible" && !this.busy && this.connection?.vaultId &&
+            this.pendingConflicts.length === 0 &&
             this.lastSuccessRecord(this.connection)?.day !== localDate()) {
           void this.run();
         }
@@ -86,6 +129,7 @@ export default class PersonalSyncPlugin extends Plugin {
   onunload(): void {
     this.unloaded = true;
     this.choice?.close();
+    this.conflictModal?.close();
     this.syncLock?.close();
   }
 
@@ -106,9 +150,111 @@ export default class PersonalSyncPlugin extends Plugin {
     try {
       await this.store.writeConnection(next);
       this.connection = next;
+      this.pendingConflicts = await readPendingConflicts(this.store, next);
+      this.updateStatusBar();
     } finally {
       this.busy = false;
     }
+  }
+
+  openConflictModal(): void {
+    if (this.pendingConflicts.length === 0) {
+      new Notice("p-sync：当前没有待解决的同步冲突。");
+      return;
+    }
+    this.conflictModal?.close();
+    const files = new VaultFiles(this.app);
+    this.conflictModal = new ConflictResolutionModal(
+      this.app,
+      [...this.pendingConflicts],
+      this.store,
+      files,
+      async (resolutions) => {
+        const result = await this.resolveConflicts(resolutions);
+        return result !== null && result.errors.length === 0 && this.pendingConflicts.length === 0;
+      },
+    );
+    this.conflictModal.open();
+  }
+
+  async resolveConflicts(resolutions: ReadonlyMap<string, ConflictResolution>): Promise<ApplyResult | null> {
+    if (this.busy) {
+      new Notice("p-sync：正在同步中，请稍候。");
+      return null;
+    }
+    const connection = this.connection;
+    if (!connection?.vaultId) {
+      new Notice("p-sync：当前仓库尚未关联云端。");
+      return null;
+    }
+
+    const lock = new SyncLock(this.app);
+    this.syncLock = lock;
+    this.busy = true;
+    let result: ApplyResult | null = null;
+    let reopenModal = false;
+    try {
+      lock.open();
+      const files = new VaultFiles(this.app);
+      const remote = new SyncRemote(connection.url, connection.token, lock.signal);
+      result = await applyConflictResolutions(
+        connection,
+        this.store,
+        files,
+        remote,
+        this.pendingConflicts,
+        resolutions,
+        lock.signal,
+      );
+
+      this.pendingConflicts = await readPendingConflicts(this.store, connection);
+
+      if (result.appliedIds.length > 0 || result.staleIds.length > 0) {
+        const outcome = await syncVault(connection, this.store, files, remote, lock.signal);
+        this.connection = outcome.connection;
+        this.pendingConflicts = outcome.conflicts;
+        if (!lock.signal.aborted && outcome.connection.vaultId && outcome.conflicts.length === 0) {
+          const { url, deviceId, vaultId } = outcome.connection;
+          this.app.saveLocalStorage(this.dailySuccessKey(), {
+            day: localDate(),
+            syncedAt: new Date().toISOString(),
+            url,
+            deviceId,
+            vaultId,
+          } satisfies DailySuccessRecord);
+        }
+      }
+
+      this.updateStatusBar();
+
+      if (result.errors.length > 0) {
+        new Notice(`p-sync：部分冲突应用失败：${result.errors[0]}`, 10000);
+        reopenModal = this.pendingConflicts.length > 0;
+      } else if (result.staleIds.length > 0) {
+        new Notice("p-sync：部分文件在打开期间已变化，已为你刷新最新冲突列表。", 8000);
+        reopenModal = this.pendingConflicts.length > 0;
+      } else if (this.pendingConflicts.length > 0) {
+        new Notice(`p-sync：已应用 ${result.appliedIds.length} 项，还有 ${this.pendingConflicts.length} 项待处理。`);
+        reopenModal = true;
+      } else {
+        new Notice("p-sync：冲突已全部解决并同步完成。");
+      }
+    } catch (error) {
+      if (lock.signal.aborted) {
+        if (!this.unloaded) new Notice("p-sync：已取消操作。");
+      } else {
+        new Notice(`p-sync：${error instanceof Error ? error.message : "应用冲突方案失败。"}`, 10000);
+      }
+    } finally {
+      this.syncLock = undefined;
+      this.busy = false;
+      lock.close();
+    }
+
+    if (reopenModal && !this.unloaded) {
+      this.openConflictModal();
+    }
+    return result;
   }
 
   startSetup(mode: SetupMode): Promise<void> {
@@ -134,6 +280,7 @@ export default class PersonalSyncPlugin extends Plugin {
     this.syncLock = lock;
     this.busy = true;
     let choose = false;
+    let openConflicts = false;
     try {
       let effectiveMode = mode;
       if (!effectiveMode && !connection.vaultId) {
@@ -164,7 +311,10 @@ export default class PersonalSyncPlugin extends Plugin {
             : await syncVault(connection, this.store, files, remote, lock.signal);
 
         this.connection = outcome.connection;
-        if (!lock.signal.aborted && outcome.connection.vaultId) {
+        this.pendingConflicts = outcome.conflicts;
+        this.updateStatusBar();
+
+        if (!lock.signal.aborted && outcome.connection.vaultId && outcome.conflicts.length === 0) {
           const { url, deviceId, vaultId } = outcome.connection;
           this.app.saveLocalStorage(key, {
             day: localDate(),
@@ -175,6 +325,7 @@ export default class PersonalSyncPlugin extends Plugin {
           } satisfies DailySuccessRecord);
         }
         new Notice(`p-sync：${outcome.message}`);
+        openConflicts = !lock.signal.aborted && outcome.conflicts.length > 0;
       }
     } catch (error) {
       if (lock.signal.aborted) {
@@ -192,6 +343,8 @@ export default class PersonalSyncPlugin extends Plugin {
       this.choice?.close();
       this.choice = new FirstSyncModal(this.app, (direction) => { void this.startSetup(direction); });
       this.choice.open();
+    } else if (openConflicts && !this.unloaded) {
+      this.openConflictModal();
     }
   }
 }
@@ -322,6 +475,16 @@ class PersonalSyncSettingTab extends PluginSettingTab {
       summary.addButton((button) => {
         actions.push(button.setButtonText("立即同步").setCta().onClick(() => transfer(() => this.plugin.syncNow(), button)));
       });
+      if (this.plugin.pendingConflicts.length > 0) {
+        new Setting(panel)
+          .setClass("personal-sync-conflict-banner")
+          .setClass("personal-sync-action")
+          .setName(`有 ${this.plugin.pendingConflicts.length} 项同步冲突待解决`)
+          .setDesc("无冲突文件已完成同步，请打开冲突解决窗口逐项选择处理方式。")
+          .addButton((button) => {
+            actions.push(button.setButtonText("解决冲突").setCta().onClick(() => this.plugin.openConflictModal()));
+          });
+      }
     } else if (connection) {
       summary.setName("首次同步").setDesc("连接设置已保存，请选择笔记来源。");
       actions.push(...addSetupButtons(panel, (mode) => transfer(() => this.plugin.startSetup(mode))));

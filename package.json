@@ -12,7 +12,9 @@
   "devDependencies": {
     "@cloudflare/vite-plugin": "2.0.0-beta.v.17",
     "@cloudflare/workers-types": "5.20261118.1",
+    "@types/diff": "^7.0.2",
     "@types/node": "22.20.7",
+    "diff": "^9.0.0",
     "esbuild": "0.28.1",
     "obsidian": "1.8.7",
     "typescript": "5.9.3",

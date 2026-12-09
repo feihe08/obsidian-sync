@@ -1,7 +1,7 @@
 import { isUtf8 } from "node:buffer";
 import { randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { FileSystemAdapter, MarkdownView, type App } from "obsidian";
 import { CONFIG_DIR, foldPath, isConfigPath, isValidPath, MAX_BLOB_BYTES } from "../shared/protocol";
 
@@ -126,6 +126,81 @@ export class VaultFiles {
       }
     }
     await this.writeFile(relativePath, bytes);
+  }
+
+  async statMtime(relativePath: string): Promise<number | null> {
+    const full = this.fullPath(relativePath);
+    try {
+      const info = await stat(full);
+      return info.mtimeMs;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
+  }
+
+  getBacklinks(targetPaths: readonly string[]): string[] {
+    const resolved = this.app.metadataCache?.resolvedLinks;
+    if (!resolved || targetPaths.length === 0) return [];
+    const targets = new Set(targetPaths);
+    const sources: string[] = [];
+    for (const [source, links] of Object.entries(resolved)) {
+      if (targets.has(source)) continue;
+      for (const dest of Object.keys(links)) {
+        if (targets.has(dest)) {
+          sources.push(source);
+          break;
+        }
+      }
+    }
+    return sources.sort();
+  }
+
+  async renamePath(oldPath: string, newPath: string, updateLinks: boolean): Promise<void> {
+    if (oldPath === newPath) return;
+    const oldFull = this.fullPath(oldPath);
+    const newFull = this.fullPath(newPath);
+    const caseOnly = foldPath(oldPath) === foldPath(newPath);
+
+    await mkdir(dirname(newFull), { recursive: true });
+
+    if (updateLinks && typeof this.app.fileManager?.renameFile === "function") {
+      const abstractFile = this.app.vault.getAbstractFileByPath?.(oldPath);
+      if (abstractFile) {
+        if (caseOnly) {
+          try {
+            await this.app.fileManager.renameFile(abstractFile, newPath);
+            const names = await readdir(dirname(newFull));
+            if (names.includes(basename(newFull))) {
+              await this.flushOpenEditors();
+              return;
+            }
+          } catch {
+            // Fall through to APFS-safe two-step rename below.
+          }
+        } else {
+          await this.app.fileManager.renameFile(abstractFile, newPath);
+          await this.flushOpenEditors();
+          await this.pruneEmptyDirs(dirname(oldFull));
+          return;
+        }
+      }
+    }
+
+    if (caseOnly) {
+      const tempFull = join(dirname(oldFull), `.personal-sync-case-${randomUUID()}.tmp`);
+      await rename(oldFull, tempFull);
+      try {
+        await rename(tempFull, newFull);
+      } catch (error) {
+        await rename(tempFull, oldFull).catch(() => {});
+        throw error;
+      }
+      return;
+    }
+
+    await rename(oldFull, newFull);
+    await this.pruneEmptyDirs(dirname(oldFull));
   }
 
   async removeFile(relativePath: string, backup: BackupFn): Promise<void> {

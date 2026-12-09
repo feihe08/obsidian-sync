@@ -9,7 +9,15 @@ import {
   MAX_MANIFEST_BYTES,
   sameContent,
 } from "../shared/protocol";
-import { mergeMarkdown } from "./merge";
+import {
+  type ConflictItem,
+  conflictFoldedRoots,
+  detectMediaType,
+  findPathConflictGroups,
+  pathUnderFoldedRoot,
+  writePendingConflicts,
+} from "./conflicts";
+import { canMergeText, mergeMarkdown } from "./merge";
 import { type Current, sha256, type SyncRemote } from "./remote";
 import type { Connection, PendingPublish, StateStore, SyncState } from "./state";
 import type { VaultFiles } from "./vault-files";
@@ -17,6 +25,7 @@ import type { VaultFiles } from "./vault-files";
 export interface SyncOutcome {
   connection: Connection;
   message: string;
+  conflicts: ConflictItem[];
 }
 
 const fileMap = (files: readonly FileEntry[]) => new Map(files.map((entry) => [entry.path, entry]));
@@ -187,7 +196,12 @@ export async function setupUpload(
     files: pending.request.files,
     pending: null,
   });
-  return { connection: linked, message: `已创建云端副本，共上传 ${pending.request.files.length} 个文件。` };
+  await writePendingConflicts(store, linked, []);
+  return {
+    connection: linked,
+    message: `已创建云端副本，共上传 ${pending.request.files.length} 个文件。`,
+    conflicts: [],
+  };
 }
 
 export async function setupDownload(
@@ -242,8 +256,13 @@ export async function setupDownload(
     files: snapshot,
     pending: null,
   });
+  await writePendingConflicts(store, linked, []);
   const conflictNote = conflicts ? `，${conflicts} 个同名冲突已另存本地副本` : "";
-  return { connection: linked, message: `已关联云端，下载 ${downloaded} 个文件${conflictNote}。` };
+  return {
+    connection: linked,
+    message: `已关联云端，下载 ${downloaded} 个文件${conflictNote}。`,
+    conflicts: [],
+  };
 }
 
 export async function syncVault(
@@ -284,7 +303,7 @@ export async function syncVault(
   const backup = async (path: string, bytes: Uint8Array) => {
     await store.saveRecovery(path, bytes);
   };
-  const totals = { uploaded: 0, downloaded: 0, removedServer: 0, removedLocal: 0, merged: 0, conflicts: 0 };
+  const totals = { uploaded: 0, downloaded: 0, removedServer: 0, removedLocal: 0, merged: 0 };
 
   for (let attempt = 0; attempt < 3; attempt++) {
     signal.throwIfAborted();
@@ -297,31 +316,20 @@ export async function syncVault(
       if (bytes !== null) disk.set(path, entryFor(path, bytes));
     }
 
-    const occupied = new Set<string>([
-      ...[...base.keys(), ...server.keys(), ...disk.keys()].map(foldPath),
-    ]);
-
-    const uploads: FileEntry[] = [];
-    const diskReadyUploads: FileEntry[] = [];
+    let uploads: FileEntry[] = [];
+    let diskReadyUploads: FileEntry[] = [];
     const memoryBlobs = new Map<string, Uint8Array>();
     const localPayloads = new Map<string, Uint8Array>();
-    const conflictCopies: Array<{ entry: FileEntry; bytes: Uint8Array }> = [];
-    const serverRemovals: string[] = [];
-    const localRemovals: FileEntry[] = [];
-    const replacements: FileEntry[] = [];
-    const downloads: FileEntry[] = [];
+    let serverRemovals: string[] = [];
+    let localRemovals: FileEntry[] = [];
+    let replacements: FileEntry[] = [];
+    let downloads: FileEntry[] = [];
+    let detectedConflicts: ConflictItem[] = [];
+    const blobsToCache = new Map<string, Uint8Array>();
+    const remoteEntriesToCache = new Map<string, FileEntry>();
+    const deferredPaths = new Set<string>();
     let mergedCount = 0;
-    let conflictCount = 0;
-
-    const recordConflictCopy = async (path: string, localBytes: Uint8Array, remoteEntry: FileEntry) => {
-      const copyPath = conflictCopyPath(path, occupied);
-      const copyEntry = entryFor(copyPath, localBytes);
-      conflictCopies.push({ entry: copyEntry, bytes: localBytes });
-      uploads.push(copyEntry);
-      memoryBlobs.set(copyPath, localBytes);
-      replacements.push(remoteEntry);
-      conflictCount++;
-    };
+    const nowIso = new Date().toISOString();
 
     for (const path of new Set([...base.keys(), ...disk.keys(), ...server.keys()])) {
       signal.throwIfAborted();
@@ -336,21 +344,56 @@ export async function syncVault(
             diskReadyUploads.push(ours);
           } else if (sameContent(ours, previous)) {
             localRemovals.push(ours);
-          } else {
-            // Local edit beats remote deletion so edits are never lost.
+          } else if (isConfigPath(path)) {
+            // Keep .obsidian config edits silently without interrupting the user.
             uploads.push(ours);
             diskReadyUploads.push(ours);
-            conflictCount++;
+          } else {
+            const localBytes = await files.readFile(path);
+            if (!localBytes || !sameContent(ours, entryFor(path, localBytes))) {
+              throw new Error(`同步期间文件被修改，请重试：${path}`);
+            }
+            const mtime = await files.statMtime(path);
+            detectedConflicts.push({
+              id: randomUUID(),
+              kind: "modify-delete",
+              path,
+              direction: "local-edited-remote-deleted",
+              modifiedEntry: ours,
+              baseEntry: previous,
+              isText: canMergeText(localBytes),
+              mediaType: detectMediaType(path),
+              localMtimeMs: mtime,
+              detectedAt: nowIso,
+            });
+            remoteEntriesToCache.set(previous.hash, previous);
+            deferredPaths.add(path);
           }
         } else if (theirs) {
           if (!previous) {
             downloads.push(theirs);
           } else if (sameContent(theirs, previous)) {
             serverRemovals.push(path);
-          } else {
-            // Remote edit beats local deletion so edits are never lost.
+          } else if (isConfigPath(path)) {
             downloads.push(theirs);
-            conflictCount++;
+          } else {
+            const remoteBytes = await remote.downloadBlob(theirs);
+            signal.throwIfAborted();
+            blobsToCache.set(theirs.hash, remoteBytes);
+            remoteEntriesToCache.set(previous.hash, previous);
+            detectedConflicts.push({
+              id: randomUUID(),
+              kind: "modify-delete",
+              path,
+              direction: "remote-edited-local-deleted",
+              modifiedEntry: theirs,
+              baseEntry: previous,
+              isText: canMergeText(remoteBytes),
+              mediaType: detectMediaType(path),
+              localMtimeMs: null,
+              detectedAt: nowIso,
+            });
+            deferredPaths.add(path);
           }
         }
         continue;
@@ -358,52 +401,114 @@ export async function syncVault(
 
       if (sameContent(ours, theirs)) continue;
 
-      if (!previous) {
-        if (isConfigPath(path)) {
-          replacements.push(theirs);
+      if (isConfigPath(path)) {
+        if (previous && sameContent(theirs, previous)) {
+          uploads.push(ours);
+          diskReadyUploads.push(ours);
         } else {
-          const localBytes = await files.readFile(path);
-          if (!localBytes) throw new Error(`同步期间文件消失：${path}`);
-          await recordConflictCopy(path, localBytes, theirs);
+          replacements.push(theirs);
         }
-      } else if (sameContent(theirs, previous)) {
+        continue;
+      }
+
+      if (previous && sameContent(theirs, previous)) {
         uploads.push(ours);
         diskReadyUploads.push(ours);
-      } else if (sameContent(ours, previous)) {
+      } else if (previous && sameContent(ours, previous)) {
         replacements.push(theirs);
-      } else if (isConfigPath(path)) {
-        replacements.push(theirs);
-      } else if (path.toLowerCase().endsWith(".md")) {
+      } else {
         const localBytes = await files.readFile(path);
         if (!localBytes || !sameContent(ours, entryFor(path, localBytes))) {
           throw new Error(`同步期间文件被修改，请重试：${path}`);
         }
-        const [baseBytes, remoteBytes] = await Promise.all([
-          remote.downloadBlob(previous),
+        const [remoteBytes, baseBytes] = await Promise.all([
           remote.downloadBlob(theirs),
+          previous ? remote.downloadBlob(previous) : Promise.resolve(null),
         ]);
-        const merged = await mergeMarkdown(baseBytes, localBytes, remoteBytes, signal);
-        if (!merged) {
-          localPayloads.set(path, remoteBytes);
-          await recordConflictCopy(path, localBytes, theirs);
-          continue;
+        signal.throwIfAborted();
+
+        if (previous && baseBytes && path.toLowerCase().endsWith(".md")) {
+          const merged = await mergeMarkdown(baseBytes, localBytes, remoteBytes, signal);
+          if (merged) {
+            const target = entryFor(path, merged);
+            if (!sameContent(target, theirs)) {
+              uploads.push(target);
+              memoryBlobs.set(path, merged);
+              if (sameContent(target, ours)) diskReadyUploads.push(target);
+            }
+            if (!sameContent(target, ours)) {
+              replacements.push(target);
+              localPayloads.set(path, merged);
+            }
+            mergedCount++;
+            continue;
+          }
         }
-        const target = entryFor(path, merged);
-        if (!sameContent(target, theirs)) {
-          uploads.push(target);
-          memoryBlobs.set(path, merged);
-          if (sameContent(target, ours)) diskReadyUploads.push(target);
+
+        blobsToCache.set(theirs.hash, remoteBytes);
+        const bothText = canMergeText(localBytes) && canMergeText(remoteBytes);
+        if (bothText) {
+          if (previous && baseBytes) blobsToCache.set(previous.hash, baseBytes);
+          detectedConflicts.push({
+            id: randomUUID(),
+            kind: "text",
+            path,
+            localEntry: ours,
+            remoteEntry: theirs,
+            baseEntry: previous ?? null,
+            detectedAt: nowIso,
+          });
+        } else {
+          const mtime = await files.statMtime(path);
+          detectedConflicts.push({
+            id: randomUUID(),
+            kind: "binary",
+            path,
+            mediaType: detectMediaType(path),
+            localEntry: ours,
+            remoteEntry: theirs,
+            localMtimeMs: mtime,
+            detectedAt: nowIso,
+          });
         }
-        if (!sameContent(target, ours)) {
-          replacements.push(target);
-          localPayloads.set(path, merged);
-        }
-        mergedCount++;
-      } else {
-        const localBytes = await files.readFile(path);
-        if (!localBytes) throw new Error(`同步期间文件消失：${path}`);
-        await recordConflictCopy(path, localBytes, theirs);
+        deferredPaths.add(path);
       }
+    }
+
+    // Isolate cross-device case & file-vs-dir path conflicts so all unrelated files still sync cleanly.
+    const serverRemovalSet = new Set(serverRemovals);
+    const serverKeptEntries = [...server.values()].filter((e) => !serverRemovalSet.has(e.path));
+    const localCandidateEntries = [...uploads];
+    for (const conflict of detectedConflicts) {
+      if (conflict.kind === "modify-delete" && conflict.direction === "local-edited-remote-deleted") {
+        localCandidateEntries.push(conflict.modifiedEntry);
+      }
+    }
+    const pathConflicts = findPathConflictGroups(localCandidateEntries, serverKeptEntries, disk);
+    if (pathConflicts.length > 0) {
+      const conflictRoots = pathConflicts.flatMap(conflictFoldedRoots);
+      const isConflictedPath = (path: string) => conflictRoots.some((root) => pathUnderFoldedRoot(path, root));
+
+      uploads = uploads.filter((e) => !isConflictedPath(e.path));
+      diskReadyUploads = diskReadyUploads.filter((e) => !isConflictedPath(e.path));
+      serverRemovals = serverRemovals.filter((p) => !isConflictedPath(p));
+      localRemovals = localRemovals.filter((e) => !isConflictedPath(e.path));
+      replacements = replacements.filter((e) => !isConflictedPath(e.path));
+      downloads = downloads.filter((e) => !isConflictedPath(e.path));
+      detectedConflicts = detectedConflicts.filter((item) => {
+        if (item.kind === "text" || item.kind === "binary" || item.kind === "modify-delete") {
+          return !isConflictedPath(item.path);
+        }
+        return true;
+      });
+
+      for (const p of new Set([...base.keys(), ...disk.keys(), ...server.keys()])) {
+        if (isConflictedPath(p)) deferredPaths.add(p);
+      }
+      for (const item of pathConflicts) {
+        for (const rem of item.remoteEntries) remoteEntriesToCache.set(rem.hash, rem);
+      }
+      detectedConflicts.push(...pathConflicts);
     }
 
     const nextMap = fileMap(current.manifest.files);
@@ -478,10 +583,6 @@ export async function syncVault(
       await files.replaceFile(entry.path, bytes, backup);
       totals.downloaded++;
     }
-    for (const { entry, bytes } of conflictCopies) {
-      signal.throwIfAborted();
-      await files.writeFile(entry.path, bytes);
-    }
     if (!superseded) {
       for (const entry of downloads) {
         signal.throwIfAborted();
@@ -492,18 +593,42 @@ export async function syncVault(
     }
 
     totals.merged += mergedCount;
-    totals.conflicts += conflictCount;
 
     if (superseded && latestAfterPublish) {
-      state = advanceBaseline(state, [...replacements, ...conflictCopies.map((c) => c.entry)], []);
+      state = advanceBaseline(state, replacements, []);
       await store.writeSyncState(state);
       current = latestAfterPublish;
       continue;
     }
 
+    // Cache blobs needed for offline inspection in the conflict resolution modal.
+    if (detectedConflicts.length > 0) {
+      for (const [hash, bytes] of blobsToCache) {
+        signal.throwIfAborted();
+        await store.saveConflictBlob(hash, bytes);
+      }
+      for (const [hash, entry] of remoteEntriesToCache) {
+        if (blobsToCache.has(hash)) continue;
+        signal.throwIfAborted();
+        const existingBlob = await store.readConflictBlob(hash);
+        if (existingBlob && existingBlob.byteLength === entry.size && sha256(existingBlob) === hash) continue;
+        const bytes = await remote.downloadBlob(entry);
+        await store.saveConflictBlob(hash, bytes);
+      }
+    }
+    await writePendingConflicts(store, connection, detectedConflicts);
+
+    // Build next baseline: advance every resolved path, while keeping deferred conflict paths at their prior baseline.
+    const nextBaseline = fileMap(nextFiles.filter(({ path }) => files.includesPath(path)));
+    for (const path of deferredPaths) {
+      const prev = base.get(path);
+      if (prev) nextBaseline.set(path, prev);
+      else nextBaseline.delete(path);
+    }
+
     await store.writeSyncState({
       ...state,
-      files: nextFiles.filter(({ path }) => files.includesPath(path)),
+      files: [...nextBaseline.values()],
       pending: null,
     });
     await store.pruneRecovery();
@@ -514,9 +639,9 @@ export async function syncVault(
     if (totals.removedServer) parts.push(`云端删除 ${totals.removedServer}`);
     if (totals.removedLocal) parts.push(`本地移入恢复区 ${totals.removedLocal}`);
     if (totals.merged) parts.push(`自动合并 ${totals.merged}`);
-    if (totals.conflicts) parts.push(`冲突保留副本 ${totals.conflicts}`);
+    if (detectedConflicts.length) parts.push(`待解决冲突 ${detectedConflicts.length}`);
     const message = parts.length ? `同步完成（${parts.join("，")}）。` : "已是最新，无需同步。";
-    return { connection, message };
+    return { connection, message, conflicts: detectedConflicts };
   }
 
   throw new Error("同步期间文件持续变化，请稍后重试。");

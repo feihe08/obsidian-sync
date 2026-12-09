@@ -9,6 +9,7 @@ import {
   hasValidFiles,
   hasValidPaths,
   isAccessToken,
+  isHash,
   isPublishManifest,
   isRecord,
   isStrongEtag,
@@ -155,6 +156,61 @@ export class StateStore {
 
   async writeSyncState(state: SyncState): Promise<void> {
     await this.writeJson("sync-state", state);
+  }
+
+  async readConflictData(): Promise<unknown> {
+    try {
+      return await this.readJson("conflicts");
+    } catch {
+      return undefined;
+    }
+  }
+
+  async writeConflictData(data: unknown | null): Promise<void> {
+    if (data === null) {
+      await rm(join(this.dir, "conflicts.json"), { force: true });
+      return;
+    }
+    await this.writeJson("conflicts", data);
+  }
+
+  async saveConflictBlob(hash: string, bytes: Uint8Array): Promise<void> {
+    if (!isHash(hash)) throw new Error(`无效的冲突缓存哈希：${hash}`);
+    const dir = join(this.dir, "conflict-blobs");
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    const target = join(dir, hash);
+    const temp = join(dir, `.tmp-${randomUUID()}`);
+    try {
+      await writeFile(temp, bytes, { mode: 0o600 });
+      await rename(temp, target);
+    } finally {
+      await rm(temp, { force: true });
+    }
+  }
+
+  async readConflictBlob(hash: string): Promise<Uint8Array | null> {
+    if (!isHash(hash)) return null;
+    try {
+      return await readFile(join(this.dir, "conflict-blobs", hash));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
+  }
+
+  async pruneConflictBlobs(keepHashes: ReadonlySet<string>): Promise<void> {
+    const dir = join(this.dir, "conflict-blobs");
+    let entries: string[];
+    try {
+      entries = await readdir(dir);
+    } catch {
+      return;
+    }
+    for (const name of entries) {
+      if (!keepHashes.has(name)) {
+        await rm(join(dir, name), { force: true }).catch(() => {});
+      }
+    }
   }
 
   async saveRecovery(relativePath: string, bytes: Uint8Array): Promise<string> {
