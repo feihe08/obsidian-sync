@@ -43,11 +43,12 @@ npm run build
 ## 同步规则
 
 - **触发时机**：每天首次打开或回到 Obsidian 前台时自动同步一次；失败会在下次回到前台时重试。也可随时点击设置页 **立即同步** 或在命令面板执行 **p-sync: 立即同步**。同步弹窗提供 **取消同步** 按钮。
-- **同步范围**：同步普通笔记与附件（单文件上限 64 MiB）；排除 Obsidian 配置目录（`vault.configDir`）、所有 `.` 开头的隐藏文件/目录（如 `.git`、`.trash`、`.DS_Store`）和符号链接。
+- **同步范围**：同步普通笔记、附件以及 `.obsidian/` 配置目录（含插件、主题、快捷键和设置，单文件上限 64 MiB）；自动排除 `.obsidian/workspace.json`、`.obsidian/workspace-mobile.json`、所有其他 `.` 开头的隐藏文件/目录（如 `.git`、`.trash`、`.DS_Store` 以及 `.obsidian/` 内部的隐藏文件）和符号链接。同步 `.obsidian/` 更新后，重启 Obsidian 即可让插件与主题变更生效。
 - **未保存编辑**：同步开始前自动保存已打开的 Markdown 编辑器缓冲区；更新已打开的笔记时通过 `Vault.process` 原地刷新。
 - **合并与冲突（零死锁）**：
   - Markdown 两端修改不重叠时，自动调用 `/usr/bin/git merge-file` 合并。
-  - Markdown 重叠冲突或二进制文件双端修改时，保留云端版本在原路径，将本机版本另存为 `原文件名 (conflict YYYY-MM-DD HH-mm-ss).扩展名` 并同步到两端，不阻塞其他文件。
+  - 普通笔记重叠冲突或二进制文件双端修改时，保留云端版本在原路径，将本机版本另存为 `原文件名 (conflict YYYY-MM-DD HH-mm-ss).扩展名` 并同步到两端，不阻塞其他文件。
+  - `.obsidian/` 配置文件双端修改时，以云端版本为准覆盖本机（避免在隐藏目录里累积不可见的冲突副本），被覆盖的本机原件仍会备份到恢复区保留 14 天。
   - 编辑优先于删除：一端修改、另一端删除时，保留被修改的版本。
 - **本地恢复区**：被远端覆盖或删除的本地原件会自动备份到 `~/Library/Application Support/Obsidian Personal Sync/<库编号>/recovery/`，14 天后自动清理。
 

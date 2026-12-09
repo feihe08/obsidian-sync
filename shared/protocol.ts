@@ -1,5 +1,6 @@
 export const MAX_BLOB_BYTES = 64 * 1024 * 1024;
 export const MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
+export const CONFIG_DIR = ".obsidian";
 
 export interface FileEntry {
   path: string;
@@ -77,12 +78,20 @@ export function sameContent(left: FileEntry, right: FileEntry): boolean {
   return left.hash === right.hash && left.size === right.size;
 }
 
+export function isConfigPath(path: string): boolean {
+  return path.startsWith(CONFIG_DIR + "/");
+}
+
 export function isValidPath(path: string): boolean {
   if (path.length > 1024 || invalidNameCharacters.test(path) || textEncoder.encode(path).length > 1023) {
     return false;
   }
-  return path.split("/").every((part) =>
-    part.length > 0 && !part.startsWith(".") && !/[. ]$/.test(part) &&
+  const parts = path.split("/");
+  if (parts[0] === CONFIG_DIR && parts.length < 2) return false;
+  return parts.every((part, index) =>
+    part.length > 0 &&
+    (part === CONFIG_DIR ? index === 0 : !part.startsWith(".")) &&
+    !/[. ]$/.test(part) &&
     textEncoder.encode(part).length <= 255,
   );
 }

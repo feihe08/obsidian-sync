@@ -4,6 +4,7 @@ import {
   type PublishManifest,
   findPathConflict,
   foldPath,
+  isConfigPath,
   isValidPath,
   MAX_MANIFEST_BYTES,
   sameContent,
@@ -219,10 +220,12 @@ export async function setupDownload(
     const remoteBytes = await remote.downloadBlob(entry);
     signal.throwIfAborted();
     if (existing) {
-      const copyPath = conflictCopyPath(entry.path, occupied);
-      await files.writeFile(copyPath, existing);
+      if (!isConfigPath(entry.path)) {
+        const copyPath = conflictCopyPath(entry.path, occupied);
+        await files.writeFile(copyPath, existing);
+        conflicts++;
+      }
       await files.replaceFile(entry.path, remoteBytes, backup);
-      conflicts++;
     } else {
       await files.writeFile(entry.path, remoteBytes);
     }
@@ -356,13 +359,19 @@ export async function syncVault(
       if (sameContent(ours, theirs)) continue;
 
       if (!previous) {
-        const localBytes = await files.readFile(path);
-        if (!localBytes) throw new Error(`同步期间文件消失：${path}`);
-        await recordConflictCopy(path, localBytes, theirs);
+        if (isConfigPath(path)) {
+          replacements.push(theirs);
+        } else {
+          const localBytes = await files.readFile(path);
+          if (!localBytes) throw new Error(`同步期间文件消失：${path}`);
+          await recordConflictCopy(path, localBytes, theirs);
+        }
       } else if (sameContent(theirs, previous)) {
         uploads.push(ours);
         diskReadyUploads.push(ours);
       } else if (sameContent(ours, previous)) {
+        replacements.push(theirs);
+      } else if (isConfigPath(path)) {
         replacements.push(theirs);
       } else if (path.toLowerCase().endsWith(".md")) {
         const localBytes = await files.readFile(path);

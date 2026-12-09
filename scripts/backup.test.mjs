@@ -66,6 +66,7 @@ test("legacy, manual and scheduled backups remain independent and restorable", a
   const fixtures = new Map([
     ["Notes/你好.md", Buffer.from("# Backup\r\n\r\nSome words")],
     ["Attachments/test.png", Buffer.from([0, 137, 80, 78, 71, 255, 0])],
+    [".obsidian/app.json", Buffer.from('{"livePreview":true}\n')],
     ["empty.txt", Buffer.alloc(0)],
   ]);
   const files = [];
@@ -87,7 +88,21 @@ test("legacy, manual and scheduled backups remain independent and restorable", a
   const [first, replay] = await Promise.all([client.manual(), client.manual()]);
   assert.deepEqual(first, replay);
   assert.equal(first.revision, revision);
-  assert.equal(first.fileCount, 3);
+  assert.equal(first.fileCount, 4);
+
+  // Worker must still reject bare .obsidian, nested dotfiles inside .obsidian, and other hidden directories.
+  const badHash = createHash("sha256").update("x").digest("hex");
+  for (const invalidPath of [".obsidian", ".obsidian/.DS_Store", ".obsidian/.obsidian/app.json", ".git/HEAD", "sub/.obsidian/app.json"]) {
+    const body = JSON.stringify({
+      schemaVersion: 1,
+      vaultId,
+      deviceId,
+      operationId: randomUUID(),
+      files: [{ path: invalidPath, hash: badHash, size: 1 }],
+    });
+    const res = await request("/v1/manifest", "PUT", body, { "If-Match": (await request("/v1/manifest")).headers.get("etag") });
+    assert.equal(res.status, 400, `expected 400 for invalid path ${invalidPath}`);
+  }
 
   // Simulate an existing pre-0.2.0 date-only snapshot in R2 and confirm read/restore compatibility.
   const bucket = await mf.getR2Bucket("SYNC_BUCKET");

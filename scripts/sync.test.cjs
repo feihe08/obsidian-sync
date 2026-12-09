@@ -513,3 +513,56 @@ run("StateStore prunes recovery folders older than retention window", async (t) 
   assert.equal(existsSync(join(store.stateDir, "recovery", "2020-01-01")), false);
   assert.equal(existsSync(freshPath), true);
 });
+
+run(".obsidian config syncs plugins/settings while excluding workspace files, nested dotfiles, and hidden conflict clutter", async (t) => {
+  const server = testServer(false);
+  const macA = await createMac(t, { linked: false, server });
+  await macA.writeDisk("Notes/Hello.md", "# Hello\n");
+  await macA.writeDisk(".obsidian/app.json", '{"livePreview":true}\n');
+  await macA.writeDisk(".obsidian/themes/Minimal/theme.css", "body { color: #111; }\n");
+  await macA.writeDisk(".obsidian/plugins/calendar/data.json", '{"weekStart":"monday"}\n');
+  await macA.writeDisk(".obsidian/workspace.json", '{"active":"macA"}\n');
+  await macA.writeDisk(".obsidian/workspace-mobile.json", '{"active":"mobile"}\n');
+  await macA.writeDisk(".obsidian/.DS_Store", Buffer.from([0, 1]));
+  await macA.writeDisk(".obsidian/plugins/calendar/.git/HEAD", "ref: refs/heads/main\n");
+  await macA.writeDisk(".git/HEAD", "ref: refs/heads/main\n");
+  await macA.startSetup("upload");
+
+  assert.deepEqual(server.snapshot().manifest.files.map((f) => f.path).sort(), [
+    ".obsidian/app.json",
+    ".obsidian/plugins/calendar/data.json",
+    ".obsidian/themes/Minimal/theme.css",
+    "Notes/Hello.md",
+  ]);
+
+  const macB = await createMac(t, { linked: false, server });
+  await macB.writeDisk(".obsidian/app.json", '{"livePreview":false}\n');
+  await macB.writeDisk(".obsidian/workspace.json", '{"active":"macB"}\n');
+  await macB.startSetup("download");
+
+  // Mac B adopts cloud .obsidian config cleanly, keeps its own workspace.json, creates no hidden conflict copy, and backs up to recovery.
+  assert.equal(await macB.readText(".obsidian/app.json"), '{"livePreview":true}\n');
+  assert.equal(await macB.readText(".obsidian/themes/Minimal/theme.css"), "body { color: #111; }\n");
+  assert.equal(await macB.readText(".obsidian/plugins/calendar/data.json"), '{"weekStart":"monday"}\n');
+  assert.equal(await macB.readText(".obsidian/workspace.json"), '{"active":"macB"}\n');
+  const obsidianEntries = await fs.readdir(join(macB.root, ".obsidian"));
+  assert.equal(obsidianEntries.some((name) => name.includes("conflict")), false);
+  const recoveryEntries = await fs.readdir(join(macB.stateDir, "recovery"), { recursive: true });
+  assert.ok(recoveryEntries.some((name) => name.endsWith(".obsidian/app.json")), "expected displaced .obsidian/app.json in recovery");
+
+  // Concurrent edits to .obsidian/app.json converge to cloud version cleanly without creating conflict copies.
+  await macA.writeDisk(".obsidian/app.json", '{"livePreview":true,"tabSize":2}\n');
+  await macA.syncNow();
+  await macB.writeDisk(".obsidian/app.json", '{"livePreview":true,"tabSize":4}\n');
+  await macB.syncNow();
+  assert.equal(await macB.readText(".obsidian/app.json"), '{"livePreview":true,"tabSize":2}\n');
+  const obsidianEntriesAfter = await fs.readdir(join(macB.root, ".obsidian"));
+  assert.equal(obsidianEntriesAfter.some((name) => name.includes("conflict")), false);
+
+  // Removing a plugin on Mac A removes it on Mac B and prunes the empty plugin directory.
+  await fs.rm(join(macA.root, ".obsidian/plugins/calendar"), { recursive: true, force: true });
+  await macA.syncNow();
+  await macB.syncNow();
+  assert.equal(existsSync(join(macB.root, ".obsidian/plugins/calendar")), false);
+  assert.equal(existsSync(join(macB.root, ".obsidian/app.json")), true);
+});

@@ -3,15 +3,20 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { FileSystemAdapter, MarkdownView, type App } from "obsidian";
-import { foldPath, isValidPath, MAX_BLOB_BYTES } from "../shared/protocol";
+import { CONFIG_DIR, foldPath, isConfigPath, isValidPath, MAX_BLOB_BYTES } from "../shared/protocol";
 
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const EXCLUDED_CONFIG_FILES = new Set([
+  `${CONFIG_DIR}/workspace.json`,
+  `${CONFIG_DIR}/workspace-mobile.json`,
+].map(foldPath));
 
 export type BackupFn = (relativePath: string, bytes: Uint8Array) => Promise<void>;
 
 export class VaultFiles {
   readonly basePath: string;
   private readonly configKey: string;
+  private readonly syncConfigDir: boolean;
 
   constructor(private readonly app: App) {
     if (process.platform !== "darwin" || !(app.vault.adapter instanceof FileSystemAdapter)) {
@@ -19,19 +24,28 @@ export class VaultFiles {
     }
     this.basePath = resolve(app.vault.adapter.getBasePath());
     this.configKey = foldPath(app.vault.configDir);
+    this.syncConfigDir = app.vault.configDir === CONFIG_DIR;
   }
 
   includesPath(path: string): boolean {
     if (!isValidPath(path)) return false;
     const key = foldPath(path);
-    return key !== this.configKey && !key.startsWith(this.configKey + "/") &&
-      !path.split("/").some((part) => part.startsWith("."));
+    if (isConfigPath(path)) {
+      return this.syncConfigDir && !EXCLUDED_CONFIG_FILES.has(key);
+    }
+    return key !== this.configKey && !key.startsWith(this.configKey + "/");
   }
 
-  private excludesPath(path: string): boolean {
-    const key = foldPath(path);
+  private excludesEntry(relative: string, isDirectory: boolean): boolean {
+    if (isDirectory && relative === CONFIG_DIR) return !this.syncConfigDir;
+    const key = foldPath(relative);
+    if (isConfigPath(relative)) {
+      return !this.syncConfigDir ||
+        EXCLUDED_CONFIG_FILES.has(key) ||
+        relative.split("/").slice(1).some((part) => part.startsWith("."));
+    }
     return key === this.configKey || key.startsWith(this.configKey + "/") ||
-      path.split("/").some((part) => part.startsWith("."));
+      relative.split("/").some((part) => part.startsWith("."));
   }
 
   private fullPath(relativePath: string): string {
@@ -55,9 +69,11 @@ export class VaultFiles {
       const entries = await readdir(dir, { withFileTypes: true });
       for (const entry of entries) {
         const relative = prefix + entry.name;
-        if (this.excludesPath(relative)) continue;
         if (entry.isSymbolicLink()) continue;
-        if (!isValidPath(relative)) throw new Error(`文件名包含不支持同步的字符或格式：${relative}`);
+        if (this.excludesEntry(relative, entry.isDirectory())) continue;
+        if (!(entry.isDirectory() && relative === CONFIG_DIR) && !isValidPath(relative)) {
+          throw new Error(`文件名包含不支持同步的字符或格式：${relative}`);
+        }
         if (entry.isDirectory()) {
           await walk(join(dir, entry.name), relative + "/");
         } else if (entry.isFile()) {
